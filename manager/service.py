@@ -15,7 +15,7 @@ import urllib.request
 import uuid
 
 from .model import CONFLICT_REASON, PENDING_REASON, MappingStore, atomic_write, caddy_config, validate_mapping, validate_mappings
-from .collaboration import CollaborationClient, AddressConflict, LeaseExpired, LeasePending, RegistryUnavailable, machine_owner
+from .collaboration import CollaborationClient, AddressConflict, LeaseExpired, LeasePending, RegistryTransportUnavailable, RegistryUnavailable, machine_owner
 
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
@@ -317,8 +317,11 @@ class TunnelService:
                 retry_after = time.monotonic() + 5
                 self.registry_retry_after = retry_after
                 for pending_id in desired:
-                    self.mapping_errors[pending_id] = str(exc)
                     self.retries['Mapping:' + pending_id] = retry_after
+                    current = self.leases.get(pending_id)
+                    if (not isinstance(exc, RegistryTransportUnavailable) or not current or not current['active'] or
+                            time.monotonic() - current['heartbeat'] >= current['ttl']):
+                        self.mapping_errors[pending_id] = str(exc)
                 for pending_id, pending_lease in list(self.leases.items()):
                     if time.monotonic() - pending_lease['heartbeat'] >= pending_lease['ttl']:
                         self._release_mapping(pending_id, notify=False)
@@ -505,6 +508,8 @@ class TunnelService:
                     except AddressConflict:
                         item['enabled'] = False
                         item['disabled_reason'] = CONFLICT_REASON
+                    except RegistryTransportUnavailable as exc:
+                        self.mapping_errors[item['id']] = str(exc)
                     except (RegistryUnavailable, OSError, ValueError):
                         item['enabled'] = False
                         item['disabled_reason'] = '无法核对服务器，请稍后重新启用'

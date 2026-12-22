@@ -1,7 +1,8 @@
-"""经服务器 HTTPS 入口登记映射；使用服务器 IP 直连并校验证书。"""
+"""经服务器 HTTPS 入口登记映射，并校验证书与协作服务身份。"""
 from __future__ import annotations
 
 import http.client
+from functools import partial
 import hmac
 import json
 import os
@@ -12,6 +13,8 @@ import socket
 import ssl
 import time
 import uuid
+from urllib.parse import urlsplit
+from urllib.request import getproxies
 
 from common.collaboration_auth import SERVICE, sign
 
@@ -32,6 +35,10 @@ class RegistryUnavailable(RuntimeError):
     pass
 
 
+class RegistryTransportUnavailable(RegistryUnavailable):
+    pass
+
+
 class DirectHTTPS(http.client.HTTPSConnection):
     def __init__(self, host: str, ip: str, timeout: float):
         super().__init__(host, 443, timeout=timeout, context=ssl.create_default_context())
@@ -44,6 +51,27 @@ class DirectHTTPS(http.client.HTTPSConnection):
         except Exception:
             raw.close()
             raise
+
+
+def loopback_proxy(configured=None):
+    value = configured or getproxies().get('https', '')
+    if not value:
+        return None
+    try:
+        parsed = urlsplit(value if '://' in value else 'http://' + value)
+        if (parsed.scheme != 'http' or parsed.hostname not in {'127.0.0.1', 'localhost', '::1'} or
+                parsed.username is not None or parsed.password is not None or parsed.path not in {'', '/'} or
+                parsed.query or parsed.fragment or not parsed.port):
+            return None
+        return parsed.hostname, parsed.port
+    except ValueError:
+        return None
+
+
+def proxy_https(host: str, _ip: str, timeout: float, *, proxy):
+    conn = http.client.HTTPSConnection(*proxy, timeout=timeout, context=ssl.create_default_context())
+    conn.set_tunnel(host, 443)
+    return conn
 
 
 def machine_owner(fallback: Path) -> str:
@@ -72,9 +100,12 @@ class CollaborationClient:
         self.ip = settings['DirectServerIP']
         self.token_path = token_path
         self.connection_factory = connection_factory
+        proxy = loopback_proxy(settings.get('RegistryProxy')) if connection_factory is DirectHTTPS else None
+        self.proxy_factory = partial(proxy_https, proxy=proxy) if proxy else None
+        self.prefer_proxy = False
 
-    def _exchange(self, method: str, path: str, body: bytes | None, headers: dict) -> tuple[int, bytes, str]:
-        connection = self.connection_factory(self.domain, self.ip, 3)
+    def _exchange(self, method: str, path: str, body: bytes | None, headers: dict, factory) -> tuple[int, bytes, str]:
+        connection = factory(self.domain, self.ip, 3)
         try:
             connection.request(method, '/__personal_web_tunnel/registry/' + path, body=body, headers=headers)
             response = connection.getresponse()
@@ -82,12 +113,30 @@ class CollaborationClient:
             if len(raw) > 8192:
                 raise RegistryUnavailable('服务器协作响应过大。')
             return response.status, raw, response.getheader('X-Personal-Tunnel-Proof', '')
-        except (OSError, ValueError, http.client.HTTPException) as exc:
-            raise RegistryUnavailable('无法连接服务器协作服务。') from exc
+        except ssl.SSLCertVerificationError as exc:
+            raise RegistryUnavailable('服务器协作入口的 HTTPS 证书验证失败。') from exc
+        except (OSError, http.client.HTTPException) as exc:
+            raise RegistryTransportUnavailable('无法连接服务器协作服务。') from exc
         finally:
             connection.close()
 
     def request(self, action: str, payload: dict | None = None) -> dict:
+        direct = self.connection_factory
+        proxy = self.proxy_factory
+        if proxy is None:
+            return self._request(action, payload, direct)
+        first, second = (proxy, direct) if self.prefer_proxy else (direct, proxy)
+        try:
+            result = self._request(action, payload, first)
+            self.prefer_proxy = first is proxy
+            return result
+        except RegistryTransportUnavailable:
+            # 换链路时重新获取单次票据，保留原映射身份。
+            result = self._request(action, payload, second)
+            self.prefer_proxy = second is proxy
+            return result
+
+    def _request(self, action: str, payload: dict | None, factory) -> dict:
         if action not in {'health', 'lease/check', 'lease/acquire', 'lease/activate', 'lease/heartbeat', 'lease/release'}:
             raise ValueError('不支持的协作操作。')
         try:
@@ -97,7 +146,7 @@ class CollaborationClient:
         if not re.fullmatch(r'[a-fA-F0-9]{64}', token):
             raise RegistryUnavailable('客户端令牌不可用。')
         nonce = secrets.token_hex(16)
-        status, raw, _ = self._exchange('GET', 'health?nonce=' + nonce, None, {'Accept': 'application/json'})
+        status, raw, _ = self._exchange('GET', 'health?nonce=' + nonce, None, {'Accept': 'application/json'}, factory)
         try:
             value = json.loads(raw.decode('utf-8'))
             if not isinstance(value, dict):
@@ -117,7 +166,7 @@ class CollaborationClient:
             headers = {'Accept': 'application/json', 'Content-Type': 'application/json',
                        'X-Personal-Tunnel-Ticket': ticket,
                        'X-Personal-Tunnel-Signature': sign(token, 'request', ticket, internal_path, body)}
-            status, raw, response_proof = self._exchange('POST', action, body, headers)
+            status, raw, response_proof = self._exchange('POST', action, body, headers, factory)
             if (not isinstance(response_proof, str) or not re.fullmatch(r'[a-f0-9]{64}', response_proof) or
                 not hmac.compare_digest(response_proof, sign(token, 'response', ticket, str(status), raw))):
                 raise RegistryUnavailable('服务器协作响应认证失败。')

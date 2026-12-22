@@ -2,13 +2,14 @@
 
 [简体中文](README.zh-CN.md)
 
-Publish local Windows web applications through your own Windows server. Manage local ports in a browser, assign paths or subdomains, and coordinate mappings across computers.
+Publish local Windows web applications through your own Windows server. Manage local ports in a desktop tray window or browser, assign paths or subdomains, and coordinate mappings across computers.
 
 This repository contains the client, server automation and coordination service. Provision a public server and domain, then install the third-party dependencies from their official distributions.
 
 ## Features
 
-- A local browser interface for adding, editing, enabling and deleting mappings.
+- A desktop tray window and browser interface for adding, editing, enabling and deleting mappings.
+- Restore the same desktop page and unsaved form from the tray. Status polling updates existing rows without rebuilding the list.
 - Path mappings such as `https://demo.example.com/app/` and subdomain mappings such as `https://review.example.com/`.
 - Server-side address reservations. If another updated client owns the same address, the local mapping is disabled and its reason is shown.
 - Automatic coordination mode after the client authenticates the server's coordination service.
@@ -28,6 +29,7 @@ Install these dependencies separately.
 | Python | 3.12.10, with `sqlite3` and `ssl`; source requires 3.10+ | [Python for Windows](https://www.python.org/downloads/windows/) |
 | FRP | 0.71.0 on both ends | [Official FRP release](https://github.com/fatedier/frp/releases/tag/v0.71.0) |
 | Caddy | 2.11.7 | [Official Caddy installation guide](https://caddyserver.com/docs/install) |
+| PySide6 | 6.9.2, optional for desktop mode | [Qt for Python installation guide](https://doc.qt.io/qtforpython-6/gettingstarted.html) |
 
 Place the executables on the machines where they are used.
 
@@ -121,6 +123,24 @@ For an existing Caddy installation, supply `-CaddyExe` and `-CaddyConfig` when a
 
 After installing the client dependencies and copying `client/token.txt`, start the local website and launch the manager.
 
+For the desktop window, install PySide6 in your chosen Python environment.
+
+```powershell
+conda install -c conda-forge pyside6
+```
+
+Alternatively, install it with `python -m pip install -r desktop/requirements.txt`. Then double-click `启动桌面管理器.cmd` or `启用协作模式.cmd`, or run the desktop entry point.
+
+```powershell
+.\start-desktop.ps1
+```
+
+The launcher checks the active conda environment and Python on PATH, without a fixed installation path. Use `-PythonExe 'C:\Path\To\Python\python.exe'` to select an interpreter explicitly. See the [desktop guide](desktop/README.md).
+
+![Desktop mapping manager with sample data](docs/desktop-preview.png)
+
+Browser mode remains available without PySide6.
+
 ```powershell
 .\start-manager.ps1 -OpenBrowser
 ```
@@ -144,7 +164,11 @@ Stopping an application's local port releases its ordinary mapping. `/test` can 
 
 Updated clients can publish different paths and subdomains concurrently. An older ordinary client shares one server entry and cannot disclose its internal mapping list. While that entry is occupied, updated clients wait for verification. Update those clients to use per-mapping coordination.
 
-Use the manager's exit button or `一键停止穿透.cmd` to stop the local tunnel. Server processes use Windows scheduled tasks and can be checked after a reboot.
+Closing the desktop window hides it in the system tray. Click the tray icon or launch the desktop again to restore the same window and any unsaved form. Closing a browser tab also leaves the backend running. The desktop entry points reuse an existing backend without switching modes or restarting it.
+
+The tray's “退出桌面管理器” action closes only the desktop UI. Use “停止隧道”, the browser's explicit backend-exit button, or `一键停止穿透.cmd` to stop publishing. “刷新映射” deliberately reapplies mappings; restoring the window only reads status.
+
+Server processes use Windows scheduled tasks and can be checked after a reboot.
 
 ```powershell
 .\server\status-server.ps1
@@ -171,22 +195,28 @@ Get-Content .\server\collaboration-registry.log -Tail 60
 
 Windows cold startup can take longer than an interactive launch. Coordination setup waits up to at least 60 seconds for its Python listener.
 
+Coordination requests first use direct HTTPS. If that transport is unreachable, the client can use a loopback HTTP CONNECT proxy detected from the system or the optional `RegistryProxy` setting, such as `http://127.0.0.1:7890`. Certificate or service-authentication failures do not trigger this fallback. An unexpired active mapping is retained during a temporary transport failure.
+
 Path mappings forward a URL prefix. For an application designed to run at `/`, use a subdomain or configure the application's public base path. A mapping refresh cannot rewrite application-defined URLs.
 
 ## Development and security
 
-The Python application uses the standard library. After preparing `settings.json` and the test executables, run the focused tests on Windows.
+The backend uses the Python standard library; desktop mode additionally uses PySide6. After preparing `settings.json` and the test executables, run the focused tests on Windows.
 
 ```powershell
 python tests/test_collaboration_registry.py
 python tests/test_collaboration_client.py
 python tests/test_collaboration_setup.py
+python tests/test_registry_transport.py
+python -m unittest discover -s tests -p test_desktop.py
 ```
 
 Tests exercise reservations, conflict handling, HTTPS authentication, WebSockets and migration recovery. Real cloud reachability and certificate issuance depend on your deployment.
+
+Desktop tests use an isolated loopback backend. Install the desktop dependencies to run them. A restricted environment may prevent native Chromium startup or creation of a user-scoped named pipe; system-tray activation still needs verification in a normal Windows desktop session.
 
 Treat `server/token.txt` and `client/token.txt` as credentials. The control service uses one-time HMAC challenges and signed responses, while FRP uses its configured TLS authentication. Only share a deployment token with trusted clients. A local web application becomes publicly accessible when its mapping is published, so apply the application's own authentication as needed.
 
 ## Licence
 
-Project source is available under the [MIT licence](LICENSE). FRP, Caddy and Python are distributed under their own licences.
+Project source is available under the [MIT licence](LICENSE). FRP, Caddy, Python and PySide6/Qt are distributed separately under their own licences. See the [Qt for Python licence information](https://doc.qt.io/qtforpython-6/licenses.html).

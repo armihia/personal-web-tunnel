@@ -21,7 +21,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
-from manager.collaboration import AddressConflict, LeaseExpired, LeasePending, RegistryUnavailable, CollaborationClient, DirectHTTPS, machine_owner
+from manager.collaboration import AddressConflict, LeaseExpired, LeasePending, RegistryUnavailable, RegistryTransportUnavailable, CollaborationClient, DirectHTTPS, machine_owner
 from manager.model import CONFLICT_REASON, load_settings, validate_mapping
 from manager.service import TunnelService
 from server.collaboration_registry import Conflict, LeaseExpired as ServerLeaseExpired, LeasePending as ServerLeasePending, Registry, Server
@@ -130,6 +130,28 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(request.call_count,1)
         self.assertFalse(service.leases)
         self.assertTrue(all(item['enabled'] for item in service.mappings))
+
+    def test_temporary_transport_outage_preserves_unexpired_active_mapping(self):
+        service = self.services[0]
+        service._reconcile()
+        lease = service.leases['home']
+        lease['heartbeat'] = time.monotonic() - min(12, lease['ttl'] / 3) - 0.1
+        with patch.object(service.coordinator, 'request', side_effect=RegistryTransportUnavailable('测试连接中断')):
+            service._reconcile()
+        self.assertIs(service.leases['home'], lease)
+        self.assertTrue(service.leases['home']['active'])
+        self.assertNotIn('home', service.mapping_errors)
+        self.assertTrue(service.status()['mappings'][0]['published'])
+
+    def test_transport_outage_keeps_new_mapping_enabled_for_retry(self):
+        service = self.services[0]
+        service._reconcile()
+        with patch.object(service.coordinator, 'request', side_effect=RegistryTransportUnavailable('测试连接中断')):
+            service.mutate('POST', {'name': '等待连接', 'port': 8765, 'path': '/pending'})
+        item = next(item for item in service.store.load() if item['path'] == '/pending')
+        self.assertTrue(item['enabled'])
+        self.assertNotIn('disabled_reason', item)
+        self.assertIn(item['id'], service.mapping_errors)
 
     def test_expired_lease_is_retried_without_false_conflict(self):
         a = self.services[0]

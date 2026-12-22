@@ -25,6 +25,7 @@ client/python/
 server/collaboration-python/
 client/mappings.json
 client/coordination-state.json
+**/collaboration-owner.txt
 client/manager-runtime/
 server/frps.toml
 client/frpc.runtime.toml
@@ -32,4 +33,5 @@ server/reverse-proxy/Caddyfile
 server/reverse-proxy/generated/
 **/*.preview
 **/*.before-*
+**/*.desktop-update.tmp
 tests/.work/
